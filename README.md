@@ -2,7 +2,7 @@
 
 **Reducing time-to-treatment by 100x through intelligent facility matching**
 
-Built for Databricks Hackathon 2025 - Bridging Medical Deserts Challenge
+Built for HackNation AI 2026 Challenge 01: DataBricks- Bridging Medical Deserts Challenge
 
 ---
 
