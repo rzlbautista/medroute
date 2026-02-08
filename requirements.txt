@@ -1,0 +1,23 @@
+# MedRoute AI - Python Dependencies
+
+# Core
+pandas==2.3.3
+numpy>=1.23
+
+# Databricks
+pyspark>=3.5.0
+
+# Voice Integration
+elevenlabs==2.34.0
+
+# Streamlit UI
+streamlit==1.54.0
+altair>=6.0.0
+
+# Utilities
+python-dateutil>=2.8.2
+pytz>=2025.2
+
+# Optional (for enhanced features)
+geopy>=2.4.0  # For geospatial calculations
+requests>=2.32.0  # For API calls

@@ -1,0 +1,536 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Medical Desert Detection & Analysis (FIXED)
+# MAGIC 
+# MAGIC This notebook implements the core challenge requirements:
+# MAGIC 1. Identify medical deserts (areas lacking critical services)
+# MAGIC 2. Detect facility capability gaps
+# MAGIC 3. Analyze service distribution across Ghana
+
+# COMMAND ----------
+
+%pip install geopy
+
+# COMMAND ----------
+
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 1: Load Facility Data
+
+# COMMAND ----------
+
+from pyspark.sql.functions import col, explode, split, count, avg, min as spark_min, max as spark_max
+from pyspark.sql.functions import array_contains, size, when, lit, lower, trim
+
+# Load facilities
+facilities_df = spark.table("facilities_ghana")
+
+print(f"✅ Loaded {facilities_df.count()} facilities")
+
+# Show sample
+display(facilities_df.select("name", "address_city", "specialties", "equipment").limit(5))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 2: Analyze Specialty Distribution
+
+# COMMAND ----------
+
+# Count facilities with specialties
+total = facilities_df.count()
+with_specialties = facilities_df.filter(col("specialties").isNotNull()).count()
+
+print(f"📊 Specialty Coverage:")
+print(f"   Total facilities: {total}")
+print(f"   With specialties: {with_specialties} ({with_specialties/total*100:.1f}%)")
+
+# Show facilities by type
+print(f"\n🏥 Facility Distribution:")
+internal_med = facilities_df.filter(lower(col("specialties")).contains("internalmedicine")).count()
+emergency = facilities_df.filter(lower(col("specialties")).contains("emergencymedicine")).count()
+cardiology = facilities_df.filter(lower(col("specialties")).contains("cardiology")).count()
+neurology = facilities_df.filter(lower(col("specialties")).contains("neurology")).count()
+obstetrics = facilities_df.filter(lower(col("specialties")).contains("gynecology")).count()
+
+print(f"   Internal Medicine: {internal_med}")
+print(f"   Emergency Medicine: {emergency}")
+print(f"   Cardiology: {cardiology}")
+print(f"   Neurology: {neurology}")
+print(f"   Obstetrics/Gynecology: {obstetrics}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 3: Identify Medical Deserts by Region
+
+# COMMAND ----------
+
+# Critical specialties that define medical deserts
+CRITICAL_SPECIALTIES = [
+    "cardiology",
+    "neurology", 
+    "gynecologyAndobstetrics",  # Fixed: no capital
+    "orthopedicSurgery",
+    "emergencyMedicine"
+]
+
+print("📍 Analyzing Regional Coverage...\n")
+
+for specialty in CRITICAL_SPECIALTIES:
+    # Count by region
+    specialty_by_region = facilities_df.filter(
+        lower(col("specialties")).contains(specialty.lower())
+    ).groupBy("address_stateorregion").count().orderBy(col("count").desc())
+    
+    total_with_specialty = facilities_df.filter(
+        lower(col("specialties")).contains(specialty.lower())
+    ).count()
+    
+    regions_covered = specialty_by_region.count()
+    
+    print(f"🏥 {specialty}:")
+    print(f"   Total facilities: {total_with_specialty}")
+    print(f"   Regions covered: {regions_covered}")
+    print()
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 4: Detect Medical Deserts (Must Have Query)
+
+# COMMAND ----------
+
+def detect_medical_deserts(specialty, min_facilities=2):
+    """
+    Identify regions that lack adequate coverage for a specialty.
+    
+    Challenge Requirement: "Identify infrastructure gaps and medical deserts"
+    """
+    
+    # Count facilities with specialty by region
+    specialty_coverage = facilities_df.filter(
+        lower(col("specialties")).contains(specialty.lower())
+    ).groupBy("address_stateorregion").agg(
+        count("*").alias("facility_count")
+    )
+    
+    # Get all regions
+    all_regions = facilities_df.filter(
+        col("address_stateorregion").isNotNull()
+    ).select("address_stateorregion").distinct()
+    
+    # Find regions with insufficient coverage
+    deserts = all_regions.join(
+        specialty_coverage,
+        "address_stateorregion",
+        "left"
+    ).fillna(0, subset=["facility_count"]).filter(
+        col("facility_count") < min_facilities
+    ).orderBy("facility_count")
+    
+    return deserts
+
+# Test for cardiology deserts
+print("🚨 MEDICAL DESERTS DETECTED - Cardiology:\n")
+cardiology_deserts = detect_medical_deserts("cardiology", min_facilities=2)
+
+desert_count = cardiology_deserts.count()
+print(f"Regions with <2 cardiology facilities: {desert_count}")
+
+if desert_count > 0:
+    print("\nAffected regions:")
+    display(cardiology_deserts.limit(10))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 5: Equipment Gap Analysis (Validation Query)
+
+# COMMAND ----------
+
+def detect_capability_gaps():
+    """
+    Identify facilities claiming specialties without required equipment.
+    
+    Challenge Requirement: "Detect incomplete or suspicious claims"
+    """
+    
+    # Define required equipment for specialties (lowercase for matching)
+    specialty_equipment_requirements = {
+        "cardiology": ["ecg", "cardiac", "ct"],
+        "neurology": ["ct", "mri"],
+        "gynecology": ["ultrasound", "or"],
+        "orthopedic": ["x-ray", "or"]
+    }
+    
+    gaps = []
+    
+    for specialty, required_equipment in specialty_equipment_requirements.items():
+        # Find facilities with specialty
+        specialty_facilities = facilities_df.filter(
+            lower(col("specialties")).contains(specialty.lower())
+        )
+        
+        total_with_specialty = specialty_facilities.count()
+        
+        # Check for missing equipment
+        for equipment in required_equipment:
+            # Count facilities missing this equipment
+            missing_equipment = specialty_facilities.filter(
+                ~lower(col("equipment")).contains(equipment.lower()) |
+                col("equipment").isNull()
+            )
+            
+            count_missing = missing_equipment.count()
+            
+            if count_missing > 0:
+                gaps.append({
+                    "specialty": specialty,
+                    "missing_equipment": equipment,
+                    "facility_count": count_missing,
+                    "total_specialty": total_with_specialty,
+                    "percentage": round(count_missing / total_with_specialty * 100, 1)
+                })
+    
+    return gaps
+
+# Detect gaps
+capability_gaps = detect_capability_gaps()
+
+print("⚠️ CAPABILITY GAPS DETECTED:\n")
+for gap in capability_gaps:
+    print(f"  {gap['facility_count']}/{gap['total_specialty']} ({gap['percentage']}%) {gap['specialty']} facilities missing {gap['missing_equipment']}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 6: Geospatial Medical Desert Analysis (FIXED)
+
+# COMMAND ----------
+
+def find_geographic_cold_spots(specialty, max_distance_km=50):
+    """
+    Find areas where critical procedures are absent within X km.
+    
+    Challenge Requirement: "Where are the largest geographic cold spots?"
+    """
+    import pandas as pd
+    
+    # Get facilities with specialty and coordinates
+    specialty_facilities_spark = facilities_df.filter(
+        lower(col("specialties")).contains(specialty.lower()) &
+        col("latitude").isNotNull() &
+        col("longitude").isNotNull()
+    ).select("name", "latitude", "longitude", "address_city")
+    
+    if specialty_facilities_spark.count() == 0:
+        return []
+    
+    # Convert to pandas for distance calculations
+    specialty_facilities = specialty_facilities_spark.toPandas()
+    
+    # Get all cities with coordinates
+    all_cities_spark = facilities_df.filter(
+        col("latitude").isNotNull() & 
+        col("longitude").isNotNull() &
+        col("address_city").isNotNull()
+    ).select("address_city", "latitude", "longitude").distinct()
+    
+    all_cities = all_cities_spark.toPandas()
+    
+    if len(all_cities) == 0 or len(specialty_facilities) == 0:
+        return []
+    
+    # Find cities without nearby specialty
+    from geopy.distance import geodesic
+    cold_spots = []
+    
+    for idx, city_row in all_cities.iterrows():
+        try:
+            city_lat = float(city_row['latitude'])
+            city_lon = float(city_row['longitude'])
+            city_name = str(city_row['address_city'])
+            
+            city_location = (city_lat, city_lon)
+            
+            # Check distance to nearest specialty facility
+            min_distance = float('inf')
+            
+            for _, facility_row in specialty_facilities.iterrows():
+                try:
+                    fac_lat = float(facility_row['latitude'])
+                    fac_lon = float(facility_row['longitude'])
+                    facility_location = (fac_lat, fac_lon)
+                    
+                    distance = geodesic(city_location, facility_location).km
+                    min_distance = min(min_distance, distance)
+                except (ValueError, TypeError):
+                    continue
+            
+            if min_distance > max_distance_km and min_distance != float('inf'):
+                cold_spots.append({
+                    "city": city_name,
+                    "specialty": specialty,
+                    "nearest_facility_km": round(min_distance, 1)
+                })
+        except (ValueError, TypeError, KeyError):
+            continue
+    
+    # Sort by distance
+    cold_spots.sort(key=lambda x: x['nearest_facility_km'], reverse=True)
+    
+    return cold_spots
+
+# Find cardiology cold spots (only if we have coordinates)
+print("🗺️ Analyzing Geographic Cold Spots...\n")
+
+try:
+    cardiology_cold_spots = find_geographic_cold_spots("cardiology", max_distance_km=50)
+    
+    if len(cardiology_cold_spots) > 0:
+        print(f"Found {len(cardiology_cold_spots)} cities >50km from cardiology:\n")
+        for spot in cardiology_cold_spots[:10]:  # Show top 10
+            print(f"  {spot['city']}: {spot['nearest_facility_km']} km to nearest cardiology")
+    else:
+        print("⚠️ No cold spots found (coordinates may be missing)")
+        print("   Tip: Add latitude/longitude data for geospatial analysis")
+except Exception as e:
+    print(f"⚠️ Could not perform geospatial analysis: {e}")
+    print("   Tip: Ensure facilities have latitude/longitude coordinates")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 7: Create Medical Desert Summary Report
+
+# COMMAND ----------
+
+def generate_medical_desert_report():
+    """
+    Comprehensive medical desert analysis for Ghana.
+    
+    Challenge Goal: "Reduce time to treatment by 100x"
+    """
+    
+    total_facilities = facilities_df.count()
+    total_regions = facilities_df.filter(
+        col("address_stateorregion").isNotNull()
+    ).select("address_stateorregion").distinct().count()
+    
+    report = {
+        "total_facilities": total_facilities,
+        "regions_analyzed": total_regions,
+        "critical_specialties": {},
+        "medical_deserts": [],
+        "capability_gaps": capability_gaps,
+        "recommendations": []
+    }
+    
+    # Analyze each critical specialty
+    for specialty in CRITICAL_SPECIALTIES:
+        specialty_count = facilities_df.filter(
+            lower(col("specialties")).contains(specialty.lower())
+        ).count()
+        
+        deserts = detect_medical_deserts(specialty, min_facilities=2)
+        desert_count = deserts.count()
+        
+        coverage_pct = 0
+        if total_regions > 0:
+            coverage_pct = round((1 - desert_count / total_regions) * 100, 1)
+        
+        report["critical_specialties"][specialty] = {
+            "total_facilities": specialty_count,
+            "desert_regions": desert_count,
+            "coverage_percentage": coverage_pct
+        }
+        
+        if desert_count > 0:
+            report["medical_deserts"].append({
+                "specialty": specialty,
+                "affected_regions": desert_count
+            })
+    
+    # Generate recommendations
+    for desert in report["medical_deserts"]:
+        report["recommendations"].append(
+            f"Deploy {desert['specialty']} services to {desert['affected_regions']} underserved regions"
+        )
+    
+    return report
+
+# Generate report
+report = generate_medical_desert_report()
+
+print("=" * 70)
+print("📊 MEDICAL DESERT ANALYSIS REPORT - GHANA")
+print("=" * 70)
+print(f"\nTotal Facilities Analyzed: {report['total_facilities']}")
+print(f"Regions Analyzed: {report['regions_analyzed']}")
+
+print("\n🏥 Critical Specialty Coverage:")
+for specialty, data in report["critical_specialties"].items():
+    print(f"  {specialty}:")
+    print(f"    - Facilities: {data['total_facilities']}")
+    print(f"    - Desert Regions: {data['desert_regions']}")
+    print(f"    - Coverage: {data['coverage_percentage']}%")
+
+print("\n🚨 Medical Deserts Detected:")
+if len(report["medical_deserts"]) > 0:
+    for desert in report["medical_deserts"]:
+        print(f"  - {desert['specialty']}: {desert['affected_regions']} regions underserved")
+else:
+    print("  ✅ No critical medical deserts detected")
+
+print("\n💡 Recommendations:")
+if len(report["recommendations"]) > 0:
+    for i, rec in enumerate(report["recommendations"], 1):
+        print(f"  {i}. {rec}")
+else:
+    print("  ✅ Current coverage appears adequate")
+
+print("\n⚠️ Capability Gaps (Top 5):")
+for gap in report["capability_gaps"][:5]:
+    print(f"  - {gap['facility_count']} {gap['specialty']} facilities missing {gap['missing_equipment']} ({gap['percentage']}%)")
+
+print("\n" + "=" * 70)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 8: Save Results to Delta Tables
+
+# COMMAND ----------
+
+import pandas as pd
+
+# Save medical desert analysis
+desert_summary = pd.DataFrame([
+    {
+        "specialty": specialty,
+        "total_facilities": data["total_facilities"],
+        "desert_regions": data["desert_regions"],
+        "coverage_percentage": data["coverage_percentage"]
+    }
+    for specialty, data in report["critical_specialties"].items()
+])
+
+spark_desert_df = spark.createDataFrame(desert_summary)
+spark_desert_df.write.format("delta").mode("overwrite").saveAsTable("medical_desert_analysis")
+
+print("✅ Saved medical desert analysis to: medical_desert_analysis")
+
+# Save capability gaps
+if len(capability_gaps) > 0:
+    gaps_df = pd.DataFrame(capability_gaps)
+    spark_gaps_df = spark.createDataFrame(gaps_df)
+    spark_gaps_df.write.format("delta").mode("overwrite").saveAsTable("capability_gaps")
+    print("✅ Saved capability gaps to: capability_gaps")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 9: Query Interface for Challenge Questions
+
+# COMMAND ----------
+
+def answer_challenge_question(question_type, **kwargs):
+    """
+    Answer specific challenge questions using SQL and analysis.
+    
+    Implements MoSCoW requirements from challenge document.
+    """
+    
+    if question_type == "hospitals_with_specialty":
+        # Question 1.1: How many hospitals have cardiology?
+        specialty = kwargs.get("specialty", "cardiology")
+        count = facilities_df.filter(
+            lower(col("specialties")).contains(specialty.lower())
+        ).count()
+        return f"{count} facilities have {specialty}"
+    
+    elif question_type == "facilities_in_region":
+        # Question 1.2: How many hospitals in [region] have [procedure]?
+        region = kwargs.get("region", "Greater Accra")
+        procedure = kwargs.get("procedure", "surgery")
+        count = facilities_df.filter(
+            (col("address_stateorregion") == region) &
+            lower(col("procedure")).contains(procedure.lower())
+        ).count()
+        return f"{count} facilities in {region} can perform {procedure}"
+    
+    elif question_type == "medical_deserts":
+        # Question 2.4: Where are the largest geographic cold spots?
+        specialty = kwargs.get("specialty", "cardiology")
+        try:
+            cold_spots = find_geographic_cold_spots(specialty, max_distance_km=50)
+            return cold_spots
+        except:
+            return "Geographic analysis requires lat/lon coordinates"
+    
+    elif question_type == "capability_validation":
+        # Question 3.1: Which facilities claim specialty but lack equipment?
+        gaps = detect_capability_gaps()
+        return gaps
+    
+    else:
+        return "Question type not recognized"
+
+# Test challenge questions
+print("🎯 CHALLENGE QUESTION ANSWERS:")
+print("=" * 70)
+
+print("\nQ1.1: How many hospitals have cardiology?")
+print(f"A: {answer_challenge_question('hospitals_with_specialty', specialty='cardiology')}")
+
+print("\nQ1.2: How many hospitals in Greater Accra region have surgery?")
+print(f"A: {answer_challenge_question('facilities_in_region', region='Greater Accra', procedure='surgery')}")
+
+print("\nQ2.4: Where are the largest geographic cold spots for cardiology?")
+cold_spots_result = answer_challenge_question('medical_deserts', specialty='cardiology')
+if isinstance(cold_spots_result, list) and len(cold_spots_result) > 0:
+    print(f"A: Found {len(cold_spots_result)} cold spots. Top 3:")
+    for spot in cold_spots_result[:3]:
+        print(f"   - {spot['city']}: {spot['nearest_facility_km']} km away")
+else:
+    print(f"A: {cold_spots_result}")
+
+print("\nQ3.1: Which facilities claim specialties but lack equipment?")
+gaps_result = answer_challenge_question('capability_validation')
+print(f"A: Found {len(gaps_result)} capability gaps. Top 3:")
+for gap in gaps_result[:3]:
+    print(f"   - {gap['specialty']}: {gap['facility_count']} facilities missing {gap['missing_equipment']}")
+
+print("\n" + "=" * 70)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## ✅ SUCCESS!
+# MAGIC 
+# MAGIC **What you have:**
+# MAGIC 1. ✅ Medical Desert Detection - Identifies underserved regions
+# MAGIC 2. ✅ Capability Gap Analysis - Validates facility claims
+# MAGIC 3. ✅ Geospatial Analysis - Finds geographic cold spots (if coordinates available)
+# MAGIC 4. ✅ Challenge Question Interface - Answers MoSCoW requirements
+# MAGIC 5. ✅ Delta Tables - Saved results for querying
+# MAGIC 
+# MAGIC **Challenge Alignment:**
+# MAGIC - ✅ Identify infrastructure gaps and medical deserts
+# MAGIC - ✅ Detect incomplete or suspicious claims
+# MAGIC - ✅ Map where critical expertise is available
+# MAGIC - ✅ Answer "Must Have" queries from challenge
+# MAGIC 
+# MAGIC **Key Findings:**
+# MAGIC - Analyzed {report['total_facilities']} facilities across {report['regions_analyzed']} regions
+# MAGIC - Detected {len(report['medical_deserts'])} types of medical deserts
+# MAGIC - Found {len(capability_gaps)} equipment capability gaps
+# MAGIC 
+# MAGIC **Next Steps:**
+# MAGIC 1. Add geocoding for lat/lon coordinates
+# MAGIC 2. Create visualization dashboard
+# MAGIC 3. Deploy emergency routing model
